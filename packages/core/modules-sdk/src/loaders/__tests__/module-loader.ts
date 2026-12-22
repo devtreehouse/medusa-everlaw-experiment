@@ -1,5 +1,10 @@
 import { ModuleResolution } from "@medusajs/types"
-import { createMedusaContainer } from "@medusajs/utils"
+import {
+  createMedusaContainer,
+  getRegisteredLicensedFeatures,
+  resetLicenseState,
+  setLicensePublicKey,
+} from "@medusajs/utils"
 import { MODULE_SCOPE } from "../../types"
 import { moduleLoader } from "../module-loader"
 
@@ -212,5 +217,96 @@ describe("modules loader", () => {
         "The module TestService has to define its scope (internal | external)"
       )
     }
+  })
+})
+
+describe("license gated modules", () => {
+  const setLicenseEnv = (features: string[]): void => {
+    const { generateKeyPairSync, sign } = require("crypto")
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519")
+
+    const toSegment = (value: object): string =>
+      Buffer.from(JSON.stringify(value), "utf-8").toString("base64url")
+
+    const headerSegment = toSegment({ alg: "EdDSA" })
+    const payloadSegment = toSegment({ sub: "org_test", features })
+    const signature = sign(
+      null,
+      Buffer.from(`${headerSegment}.${payloadSegment}`, "utf-8"),
+      privateKey
+    ).toString("base64url")
+
+    process.env.MEDUSA_LICENSE_KEY = `${headerSegment}.${payloadSegment}.${signature}`
+    setLicensePublicKey(
+      publicKey.export({ type: "spki", format: "pem" }).toString()
+    )
+  }
+
+  const buildResolutions = (): Record<string, ModuleResolution> => ({
+    licensedService: {
+      resolutionPath: require.resolve("../__mocks__/@modules/licensed"),
+      definition: {
+        key: "licensedService",
+        defaultPackage: "licensedService",
+        label: "LicensedService",
+        defaultModuleDeclaration: {
+          scope: MODULE_SCOPE.INTERNAL,
+        },
+      },
+      moduleDeclaration: {
+        scope: MODULE_SCOPE.INTERNAL,
+      },
+    },
+  })
+
+  afterEach(() => {
+    delete process.env.MEDUSA_LICENSE_KEY
+
+    resetLicenseState()
+  })
+
+  it("refuses to load a module declaring a licensed feature without a license key", async () => {
+    expect.assertions(1)
+    const container = createMedusaContainer()
+
+    try {
+      await moduleLoader({
+        container,
+        moduleResolutions: buildResolutions(),
+        logger,
+      })
+    } catch (err) {
+      expect(err.message).toContain("The Medusa license key required")
+    }
+  })
+
+  it("refuses to load a module whose licensed feature the key does not cover", async () => {
+    expect.assertions(1)
+    setLicenseEnv(["other-feature"])
+    const container = createMedusaContainer()
+
+    try {
+      await moduleLoader({
+        container,
+        moduleResolutions: buildResolutions(),
+        logger,
+      })
+    } catch (err) {
+      expect(err.message).toContain('does not cover the "test-feature" feature')
+    }
+  })
+
+  it("loads a module whose licensed feature the key covers, and records the feature", async () => {
+    setLicenseEnv(["test-feature"])
+    const container = createMedusaContainer()
+
+    await moduleLoader({
+      container,
+      moduleResolutions: buildResolutions(),
+      logger,
+    })
+
+    expect(container.resolve("licensedService")).toBeDefined()
+    expect(getRegisteredLicensedFeatures()).toEqual(["test-feature"])
   })
 })
